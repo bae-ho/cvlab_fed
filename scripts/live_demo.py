@@ -294,32 +294,45 @@ def local_ip():
         return '젯슨IP'
 
 
-def draw_guide(img):
-    """미리보기용: 모델이 실제로 보는 가운데 정사각형 영역(256 축소 후 224 crop) 표시."""
+def crop_region(h, w, crop_name):
+    """--crop 설정에서 모델이 실제로 보는 영역 (x0, y0, x1, y1). scripts/gradcam.preprocess 와 같은 계산."""
+    from scripts.gradcam import CROPS
+    _, short, pos = {c[0]: c for c in CROPS}[crop_name]
+    if short is None:
+        return 0, 0, w, h
+    s = short / min(h, w)
+    nh, nw = max(224, round(h * s)), max(224, round(w * s))
+    y0 = {'c': (nh - 224) // 2, 'tl': 0, 'tr': 0, 'bl': nh - 224, 'br': nh - 224}[pos]
+    x0 = {'c': (nw - 224) // 2, 'tl': 0, 'tr': nw - 224, 'bl': 0, 'br': nw - 224}[pos]
+    return int(x0 / s), int(y0 / s), int((x0 + 224) / s), int((y0 + 224) / s)
+
+
+def draw_guide(img, crop_name='256_center'):
+    """모델이 실제로 보는 영역을 노란 사각형으로 표시."""
     import cv2
     h, w = img.shape[:2]
-    side = int(min(h, w) * 224 / 256)
-    x0, y0 = (w - side) // 2, (h - side) // 2
-    cv2.rectangle(img, (x0, y0), (x0 + side, y0 + side), (0, 255, 255), 2)
-    cv2.putText(img, 'model view', (x0 + 6, y0 + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+    x0, y0, x1, y1 = crop_region(h, w, crop_name)
+    cv2.rectangle(img, (x0 + 1, y0 + 1), (x1 - 2, y1 - 2), (0, 255, 255), 2)
+    label = 'model view' + (' (full frame, squeezed)' if crop_name == 'full' else '')
+    cv2.putText(img, label, (x0 + 6, y0 + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
     return img
 
 
 # ----------------------------------------------------------------------------
 # 화면 구성
 # ----------------------------------------------------------------------------
-def compose(frame, st, threshold, disp_w, hist_len=120):
+def compose(frame, st, threshold, disp_w, hist_len=120, crop_name='256_center', show_class=True):
     import cv2
     h, w = frame.shape[:2]
     disp_h = int(h * disp_w / w)
-    img = draw_guide(cv2.resize(frame, (disp_w, disp_h)))
+    img = draw_guide(cv2.resize(frame, (disp_w, disp_h)), crop_name)
     score, ema, cls = st.get('score'), st.get('ema'), st.get('cls', '')
     anomalous = ema is not None and ema >= threshold
     font = cv2.FONT_HERSHEY_SIMPLEX
     if ema is None:
         color, text = (90, 90, 90), st.get('status', 'warming up...')
     elif anomalous:
-        color, text = (40, 40, 220), f'ANOMALY: {cls}  {ema:.2f}'
+        color, text = (40, 40, 220), (f'ANOMALY: {cls}  {ema:.2f}' if show_class else f'ANOMALY  {ema:.2f}')
     else:
         color, text = (60, 160, 60), f'normal  {ema:.2f}'
     cv2.rectangle(img, (0, 0), (disp_w, 40), color, -1)
@@ -369,7 +382,9 @@ def build_parser():
     g.add_argument('--ema', type=float, default=0.5, help='점수 지수평활 계수 (1=평활 없음)')
     g.add_argument('--display_width', type=int, default=960)
     g.add_argument('--no_window', action='store_true', help='화면 표시 안 함 (SSH 실행, --save와 함께)')
-    g.add_argument('--save', default=None, help='표시 화면을 mp4로 저장')
+    g.add_argument('--save', default=None, help='표시 화면(배너·그래프 포함)을 mp4로 저장')
+    g.add_argument('--save_raw', default=None,
+                   help='카메라 원본 화면만 mp4로 저장 (나중에 --no_drop 으로 다시 판정할 때 사용)')
     g.add_argument('--log', default='artifacts/live_log.csv')
     g.add_argument('--threads', type=int, default=max(1, (os.cpu_count() or 2) - 1),
                    help='torch 계산 스레드 수. 화면·카메라용으로 코어 1개를 남겨야 함 (전부 쓰면 크게 느려짐)')
@@ -379,22 +394,48 @@ def build_parser():
     g.add_argument('--stream_fps', type=int, default=10, help='웹 송출 프레임 수 (CPU 절약)')
     g.add_argument('--preview_only', action='store_true',
                    help='모델 없이 카메라 화면만 보기 (카메라 위치·크기 맞추기용, --stream 과 함께)')
+    g.add_argument('--hide_class', action='store_true', help="배너에 이상 종류 이름 없이 'ANOMALY'만 표시")
+    g.add_argument('--classes', nargs='+', default=None,
+                   help='클래스 문장 직접 지정 (첫 번째가 정상). 예: --classes normal abnormal')
     g.add_argument('--no_fast_text', action='store_true', help='텍스트 인코더 EOT 절단 최적화 끄기 (비교용)')
     return p
+
+
+class RawRecorder:
+    def __init__(self, path, fps):
+        self.path, self.fps, self.w = path, fps or 30, None
+
+    def write(self, frame):
+        import cv2
+        if self.w is None:
+            os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+            self.w = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*'mp4v'), self.fps,
+                                     (frame.shape[1], frame.shape[0]))
+        self.w.write(frame)
+
+    def release(self):
+        if self.w is not None:
+            self.w.release()
+            print(f'원본 녹화: {self.path}')
 
 
 def run_preview(args, streamer):
     """모델 없이 카메라 화면 + 모델이 보는 영역 표시. Ctrl+C(또는 창에서 q)로 종료."""
     import cv2
     src = open_source(args)
-    print('미리보기 중 (Ctrl+C로 종료). 노란 사각형 = 모델이 실제로 보는 영역')
+    raw = RawRecorder(args.save_raw, getattr(src, 'fps', 30)) if args.save_raw else None
+    print('미리보기 중 (Ctrl+C로 종료). 노란 사각형 = 모델이 실제로 보는 영역'
+          + (f'  원본 녹화 중 → {args.save_raw}' if raw else ''))
     t0 = time.time()
     try:
         while True:
             ok, frame = src.read()
             if not ok:
                 break
-            view = draw_guide(cv2.resize(frame, (args.display_width, int(frame.shape[0] * args.display_width / frame.shape[1]))))
+            if raw is not None:
+                raw.write(frame)
+            view = draw_guide(cv2.resize(frame, (args.display_width, int(frame.shape[0] * args.display_width / frame.shape[1]))),
+                              args.crop)
             if streamer is not None:
                 streamer.push(view)
             if not args.no_window:
@@ -407,6 +448,8 @@ def run_preview(args, streamer):
         pass
     finally:
         src.release()
+        if raw is not None:
+            raw.release()
         if streamer is not None:
             streamer.close()
 
@@ -432,7 +475,7 @@ def main():
     torch.set_num_threads(args.threads)
     device = f'cuda:{args.cuda}' if torch.cuda.is_available() else 'cpu'
     label_map = {'ucf': UCF_LABEL_MAP, 'xd': XD_LABEL_MAP, 'cctv': CCTV_LABEL_MAP}[args.dataset]
-    prompt_text = get_prompt_text(dict(label_map))
+    prompt_text = list(args.classes) if args.classes else get_prompt_text(dict(label_map))
 
     print(f'모델 로드 중 (device={device})...')
     t0 = time.time()
@@ -475,7 +518,7 @@ def main():
                               window=len(scorer.feats), period=(t3 - last_done) if last_done else (t3 - t1))
                     st['hist'].append(ema)
                 last_done = t3
-                log.writerow([f'{t3:.3f}', fidx, len(scorer.feats), f'{score:.4f}', f'{ema:.4f}', cls,
+                log.writerow([f'{t3:.3f}', fidx, len(scorer.feats), f'{score:.4e}', f'{ema:.4e}', cls,
                               f'{(t2 - t1) * 1000:.0f}', f'{(t3 - t2) * 1000:.0f}'])
                 log_f.flush()
         except Exception as e:  # 작업 스레드 오류를 화면 루프에 알림
@@ -488,6 +531,7 @@ def main():
     th.start()
 
     writer, win = None, 'Anomaly detection (q: quit)'
+    raw = RawRecorder(args.save_raw, getattr(src, 'fps', 30)) if args.save_raw else None
     fidx, t_start, cam_t = 0, time.time(), deque(maxlen=30)
     try:
         while not stop.is_set():
@@ -496,6 +540,8 @@ def main():
                 print('프레임을 더 받을 수 없습니다 (영상 끝 또는 카메라 오류).')
                 break
             cam_t.append(time.time())
+            if raw is not None:
+                raw.write(frame)
             if fidx % STRIDE == args.offset:
                 if args.no_drop:
                     jobs.put((fidx, frame))
@@ -512,7 +558,8 @@ def main():
             with lock:
                 if len(cam_t) > 1:
                     st['cam_fps'] = (len(cam_t) - 1) / max(cam_t[-1] - cam_t[0], 1e-6)
-                view = compose(frame, st, args.threshold, args.display_width)
+                view = compose(frame, st, args.threshold, args.display_width, crop_name=args.crop,
+                               show_class=not args.hide_class)
             if args.save:
                 if writer is None:
                     writer = cv2.VideoWriter(args.save, cv2.VideoWriter_fourcc(*'mp4v'),
@@ -536,6 +583,8 @@ def main():
         # 'terminate called without an active exception' 으로 비정상 종료됨)
         th.join(timeout=180)
         src.release()
+        if raw is not None:
+            raw.release()
         if streamer is not None:
             streamer.close()
         if writer is not None:

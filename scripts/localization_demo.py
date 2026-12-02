@@ -164,7 +164,7 @@ def find_video_file(video_dir, name):
 
 
 def render_overlay(video_path, out_path, frame_scores, gt_frames, frame_classes, threshold,
-                   frame_hook=None):
+                   frame_hook=None, show_class=True):
     """원본 영상 하단에 점수 그래프 strip, 상단에 판정 배너를 그린다.
     frame_hook(i, frame, anomalous) 가 있으면 배너를 그리기 전에 프레임을 바꿀 수 있다 (Grad-CAM 등)."""
     import cv2
@@ -204,7 +204,10 @@ def render_overlay(video_path, out_path, frame_scores, gt_frames, frame_classes,
         if frame_hook is not None:
             frame = frame_hook(i, frame, anomalous)
         color = (40, 40, 220) if anomalous else (60, 160, 60)
-        text = f'ANOMALY: {frame_classes[k]}  {score:.2f}' if anomalous else f'normal  {score:.2f}'
+        if anomalous:
+            text = f'ANOMALY: {frame_classes[k]}  {score:.2f}' if show_class else f'ANOMALY  {score:.2f}'
+        else:
+            text = f'normal  {score:.2f}'
         cv2.rectangle(frame, (0, 0), (w, bar_h), color, -1)
         cv2.putText(frame, text, (6, bar_h - 7), cv2.FONT_HERSHEY_SIMPLEX, font, (255, 255, 255), thick)
         if anomalous:
@@ -355,6 +358,7 @@ def build_parser():
     g.add_argument('--cam_peak_only', action='store_true',
                    help='영상 전체 대신 점수가 가장 높은 순간 1장만 계산 (젯슨 권장)')
     g.add_argument('--fps', type=float, default=30.0, help='segments.csv의 초 단위 환산용 fps')
+    g.add_argument('--hide_class', action='store_true', help="배너·그래프에 이상 종류 이름 없이 normal/ANOMALY만 표시")
     return p
 
 
@@ -369,6 +373,11 @@ def main():
     from utils.tools import get_prompt_text
 
     args = build_parser().parse_args()
+    import platform
+    if platform.machine() in ('aarch64', 'arm64') and not torch.cuda.is_available():
+        # 젯슨 나노 등 ARM CPU: torch의 oneDNN matmul이 'could not create a primitive descriptor'로
+        # 실패하는 경우가 있어 기본 BLAS 경로를 쓰게 한다 (결과 값은 같음)
+        torch.backends.mkldnn.enabled = False
     if args.checkpoint is None:
         raise SystemExit('--checkpoint 를 지정하세요')
 
@@ -491,6 +500,8 @@ def main():
                            'max_score': round(float(np.max(score)), 4),  # 정규화 전 원점수
                            'mean_score_in_gt': None if gt_mean is None else round(gt_mean, 4)})
 
+        if args.hide_class:
+            video_cls = 'anomaly' if segs else 'normal'
         extra = f'GT: {label}   pred: {video_cls}' + ('' if iou is None else f'   IoU {iou:.2f}') \
             + ('' if vid_auc is None else f'   AUC {vid_auc:.2f}')
         plot_video(os.path.join(plot_dir, f'{name}.png'), name, frame_scores, gt_frames,
@@ -510,7 +521,8 @@ def main():
                                          os.path.join(args.out_dir, 'gradcam', f'{name}_peak.png'))
                 if not (cam is not None and args.cam_peak_only):
                     render_overlay(vpath, os.path.join(vid_dir, f'{name}_demo.mp4'),
-                                   frame_scores, gt_frames, frame_classes, threshold, frame_hook=hook)
+                                   frame_scores, gt_frames, frame_classes, threshold, frame_hook=hook,
+                                   show_class=not args.hide_class)
         print(f'[{shown}] {name}: GT={label} pred={video_cls} segments={len(segs)} max={s.max():.3f}'
               + ('' if iou is None else f' IoU={iou:.3f}') + ('' if vid_auc is None else f' AUC={vid_auc:.3f}'))
 
